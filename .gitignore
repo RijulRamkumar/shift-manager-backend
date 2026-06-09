@@ -1,0 +1,97 @@
+# =====================
+# Python
+# =====================
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+.env/
+
+# =====================
+# Django
+# =====================
+*.log
+db.sqlite3
+db.sqlite3-journal
+
+# Media & static files (if locally generated)
+media/
+staticfiles/
+
+# Django secret key / env files
+.env
+.env.*
+
+# Migrations (optional: usually you DO commit migrations)
+# Uncomment ONLY if you want to ignore migrations (not recommended)
+# */migrations/*.py
+# */migrations/*.pyc
+# !*/migrations/__init__.py
+
+# =====================
+# Testing / coverage
+# =====================
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+.pytest_cache/
+nosetests.xml
+coverage.xml
+
+# =====================
+# MyPy / type checking
+# =====================
+.mypy_cache/
+.dmypy.json
+.pyre/
+.pytype/
+
+# =====================
+# PyCharm / VSCode / IDEs
+# =====================
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# =====================
+# OS files
+# =====================
+.DS_Store
+Thumbs.db
+
+# =====================
+# Celery (if used)
+# =====================
+celerybeat-schedule
+celerybeat.pid
+
+# =====================
+# Docker (optional)
+# =====================
+docker-compose.override.yml
+
+# =====================
+# Logs & temp files
+# =====================
+*.log
+tmp/
+temp/
+
+# =====================
+# Jupyter (if used)
+# =====================
+.ipynb_checkpoints/
+
+# =====================
+# Static build artifacts (if using frontend build tools)
+# =====================
+node_modules/
+dist/
+build/
