@@ -1,6 +1,15 @@
+from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import Shift, Department, Employee, ShiftSwapRequest, TimeOffRequest
+from .models import (
+    Shift,
+    Department,
+    Employee,
+    ShiftAssignment,
+    ShiftSwapRequest,
+    TimeOffRequest,
+    Notification,
+)
 
 class DepartmentSerializer(serializers.ModelSerializer):
     class Meta:
@@ -175,3 +184,105 @@ class TimeOffRequestSerializer(serializers.ModelSerializer):
             "approved_by_name",
             "approval_notes",
         ]
+
+    def validate(self, attrs):
+        start = attrs.get("start_date", getattr(self.instance, "start_date", None))
+        end = attrs.get("end_date", getattr(self.instance, "end_date", None))
+        if start and end and end < start:
+            raise serializers.ValidationError(
+                {"end_date": "End date cannot be before start date."}
+            )
+        return attrs
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    current_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True)
+
+    def validate_current_password(self, value):
+        user = self.context["request"].user
+        if not user.check_password(value):
+            raise serializers.ValidationError("Current password is incorrect.")
+        return value
+
+    def validate_new_password(self, value):
+        validate_password(value, self.context["request"].user)
+        return value
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    uid = serializers.CharField()
+    token = serializers.CharField()
+    new_password = serializers.CharField(write_only=True)
+
+    def validate_new_password(self, value):
+        validate_password(value)
+        return value
+
+
+class AdminShiftSerializer(serializers.ModelSerializer):
+    """Create/update a shift and read it back with names + coverage."""
+
+    department_name = serializers.CharField(source="department.name", read_only=True)
+    team_name = serializers.CharField(source="team.name", read_only=True)
+    job_name = serializers.CharField(source="job.name", read_only=True)
+    shift_type_display = serializers.CharField(
+        source="get_shift_type_display", read_only=True
+    )
+    assigned_count = serializers.SerializerMethodField(read_only=True)
+    assigned_employees = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = Shift
+        fields = [
+            "id",
+            "department",
+            "department_name",
+            "team",
+            "team_name",
+            "job",
+            "job_name",
+            "shift_type",
+            "shift_type_display",
+            "start",
+            "end",
+            "notes",
+            "assigned_count",
+            "assigned_employees",
+        ]
+
+    def get_assigned_count(self, obj):
+        return obj.assignments.exclude(status="cancelled").count()
+
+    def get_assigned_employees(self, obj):
+        return [
+            {
+                "assignment_id": a.id,
+                "employee_id": a.employee.id,
+                "name": a.employee.user.get_full_name(),
+                "status": a.status,
+            }
+            for a in obj.assignments.exclude(status="cancelled").select_related(
+                "employee", "employee__user"
+            )
+        ]
+
+    def validate(self, attrs):
+        start = attrs.get("start", getattr(self.instance, "start", None))
+        end = attrs.get("end", getattr(self.instance, "end", None))
+        if start and end and end <= start:
+            raise serializers.ValidationError(
+                {"end": "Shift end must be after its start."}
+            )
+        return attrs
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = ["id", "category", "title", "body", "is_read", "created_at"]
+        read_only_fields = fields

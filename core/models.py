@@ -1,5 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import AbstractUser
+from django.core.exceptions import ValidationError
 from zoneinfo import available_timezones
 
 
@@ -18,14 +19,17 @@ class Hospital(models.Model):
         return self.name
 
 class User(AbstractUser):
-    
+    # This keeps email as the unique identifier used for authentication/login
     USERNAME_FIELD = "email"
+    
+    # This forces `createsuperuser` and forms to prompt for the username field
+    REQUIRED_FIELDS = ["username"]
+
     ROLE_CHOICES = [
         ("employee", "Employee"),
         ("admin_staff", "Admin Staff"),
         ("admin", "Admin"),
     ]
-    REQUIRED_FIELDS = []
 
     groups = models.ManyToManyField(
         "auth.Group",
@@ -37,11 +41,15 @@ class User(AbstractUser):
         related_name="core_users_permissions",
         blank=True,
     )
+    
+    # Explicitly overriding email to be unique and required
     email = models.EmailField(unique=True)
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default="employee")
+    # Expo push token for mobile notifications (optional; in-app inbox is the fallback)
+    expo_push_token = models.CharField(max_length=255, blank=True)
 
     def __str__(self):
-      return self.email
+        return self.email
 
 class Job(models.Model):
     name = models.CharField(max_length=100)
@@ -56,14 +64,14 @@ class Department(models.Model):
     hospital = models.ForeignKey(Hospital, on_delete=models.PROTECT, related_name="departments")
 
     def __str__(self) -> str:
-        return self.name
-    
+        return f"{self.name} ({self.hospital.name})"
+
 class Team(models.Model):
     department = models.ForeignKey(Department, on_delete=models.CASCADE, related_name="teams")
     name = models.CharField(max_length=100)
 
     def __str__(self) -> str:
-        return f"{self.department.name} - {self.name}"
+        return f"{self.department.name} - {self.name} ({self.department.hospital.name})"
     
 
 class Employee(models.Model):
@@ -103,6 +111,34 @@ class DayType(models.TextChoices):
     WEEKEND = "weekend", "Weekend"
     PUBLIC_HOLIDAY = "public_holiday", "Public Holiday"
 
+
+class ShiftStaffingRequirements(models.Model):
+    department = models.ForeignKey(Department, on_delete=models.CASCADE)
+    team = models.ForeignKey(
+        Team, null=True, blank=True, on_delete=models.CASCADE
+    )
+    job_role = models.ForeignKey(
+        Job, on_delete=models.PROTECT
+    )
+    shift_category = models.CharField(
+        max_length=10,
+        choices=ShiftType.choices
+    )
+    
+    day_type = models.CharField(
+        max_length=20,
+        choices=DayType.choices
+    )
+    required_count = models.PositiveIntegerField()
+
+    class Meta:
+        unique_together = (
+            "department",
+            "team",
+            "job_role",
+            "shift_category",
+            "day_type",
+        )
 class Shift(models.Model):
     department = models.ForeignKey(Department, on_delete=models.PROTECT)
     team = models.ForeignKey(Team, on_delete=models.PROTECT)
@@ -117,12 +153,19 @@ class Shift(models.Model):
         User, on_delete=models.SET_NULL, null=True
     )
     notes = models.TextField(blank=True)
+    staffing_requirement = models.ForeignKey(
+        ShiftStaffingRequirements,
+        null=True, blank=True,
+        on_delete=models.SET_NULL,
+        related_name="shifts",
+    )
+    required_count = models.PositiveIntegerField(null=True, blank=True)
 
     def duration_minutes(self):
         return int((self.end - self.start).total_seconds() / 60)
 
     def __str__(self):
-        return f"{self.shift_type} - {self.start} ({self.duration_minutes()/60} hours)"
+        return f"{self.shift_type} - {self.start} ({self.duration_minutes()/60} hours) [{self.department.hospital.name}]"
 
 class ShiftAssignment(models.Model):
     shift = models.ForeignKey(
@@ -151,32 +194,17 @@ class ShiftAssignment(models.Model):
     class Meta:
         unique_together = ("shift", "employee")
 
-class ShiftStaffingRequirements(models.Model):
-    department = models.ForeignKey(Department, on_delete=models.CASCADE)
-    team = models.ForeignKey(
-        Team, null=True, blank=True, on_delete=models.CASCADE
-    )
-    job_role = models.ForeignKey(
-        Job, on_delete=models.PROTECT
-    )
-    shift_category = models.CharField(
-        max_length=10,
-        choices=ShiftType.choices
-    )
-    
-    day_type = models.CharField(
-        max_length=20,
-        choices=DayType.choices
-    )
-    required_count = models.PositiveIntegerField()
+    def clean(self):
+        if self.employee_id and self.shift_id:
+            if self.employee.job_id != self.shift.job_id:
+                raise ValidationError(
+                    f"Employee job ({self.employee.job}) does not match shift job ({self.shift.job})."
+                )
 
-    class Meta:
-        unique_together = (
-            "department",
-            "team",
-            "job_role",
-            "shift_category",
-        )
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
 
 class ShiftSwapRequest(models.Model):
 
@@ -297,3 +325,31 @@ class TimeOffRequest(models.Model):
 
     def __str__(self):
         return f"{self.employee} - {self.time_off_type} ({self.start_date} to {self.end_date})"
+
+
+class Notification(models.Model):
+    """In-app notification. Doubles as the source for Expo push when a token exists."""
+
+    CATEGORY_CHOICES = [
+        ("swap", "Shift Swap"),
+        ("time_off", "Time Off"),
+        ("shift", "Shift"),
+        ("general", "General"),
+    ]
+
+    recipient = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="notifications"
+    )
+    category = models.CharField(
+        max_length=20, choices=CATEGORY_CHOICES, default="general"
+    )
+    title = models.CharField(max_length=255)
+    body = models.TextField(blank=True)
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.recipient.email}: {self.title}"

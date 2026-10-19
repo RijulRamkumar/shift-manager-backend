@@ -11,9 +11,21 @@ from .serializers import (
     EmployeeSettingsSerializer,
     ShiftSerializer,
     DepartmentSerializer,
+    ChangePasswordSerializer,
+    PasswordResetRequestSerializer,
+    PasswordResetConfirmSerializer,
+    AdminShiftSerializer,
+    NotificationSerializer,
 )
+from django.contrib.auth import get_user_model
+from django.contrib.auth.tokens import default_token_generator
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_date
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
+from django.conf import settings
+from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import Count
 
@@ -29,7 +41,41 @@ from core.models import (
     ShiftSwapRequest,
     ShiftStaffingRequirements,
     TimeOffRequest,
+    Notification,
 )
+from core.notifications import notify
+from core.scheduling import assignment_conflict
+
+User = get_user_model()
+
+
+def _day_type_for_shift(shift):
+    """Derive DayType from shift.start weekday (no public-holiday table yet)."""
+    weekday = shift.start.weekday()  # 0=Mon … 6=Sun
+    return "weekend" if weekday >= 5 else "weekday"
+
+
+def lookup_staffing_requirement(shift):
+    """Return the best-matching ShiftStaffingRequirements row, or None."""
+    day_type = _day_type_for_shift(shift)
+    base = dict(
+        department=shift.department,
+        job_role=shift.job,
+        shift_category=shift.shift_type,
+        day_type=day_type,
+    )
+    req = ShiftStaffingRequirements.objects.filter(team=shift.team, **base).first()
+    if not req:
+        req = ShiftStaffingRequirements.objects.filter(team=None, **base).first()
+    return req
+
+
+def required_count_for_shift(shift):
+    """Required headcount for a shift, using snapshot when available."""
+    if shift.staffing_requirement_id is not None:
+        return shift.staffing_requirement.required_count
+    req = lookup_staffing_requirement(shift)
+    return req.required_count if req else None
 
 
 class ShiftListCreateView(APIView):
@@ -80,23 +126,21 @@ class AvailableShiftAssignmentsView(APIView):
         try:
             employee = request.user.employee
         except Employee.DoesNotExist:
-            return Response(
-                {"detail": "No employee record found."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            return Response([])
 
-        # Get all future shift assignments in same department, excluding own assignments
+        # Future shifts from employees in the same team, hospital, and job role only.
         now = timezone.now()
         available_assignments = (
             ShiftAssignment.objects.filter(
-                shift__department=employee.department,
-                employee__team=employee.team,
-                shift__job=employee.job,
                 shift__start__gte=now,
                 status="assigned",
+                employee__team=employee.team,
+                employee__job=employee.job,
+                employee__department__hospital=employee.department.hospital,
             )
             .exclude(employee=employee)
-            .select_related("employee", "shift")
+            .select_related("employee", "employee__user", "shift", "shift__department")
+            .order_by("shift__start")
         )
         # Serialize with employee info
         data = []
@@ -174,11 +218,12 @@ class GetFullRecordView(APIView):
         if next_assignment:
             shift = next_assignment.shift
             next_shift = {
+                "id": shift.id,
                 "category": shift.get_shift_type_display(),
                 "start": shift.start.isoformat(),
                 "end": shift.end.isoformat(),
-                "required": 6,
-                "assigned": shift.assignments.count(),
+                "required": required_count_for_shift(shift),
+                "assigned": shift.assignments.exclude(status="cancelled").count(),
             }
 
         weekly_shifts = []
@@ -284,7 +329,7 @@ class SettingsView(APIView):
                     "first_name": user.first_name,
                     "last_name": user.last_name,
                     "email": user.email,
-                    "hospitals": list(get_admin_hospitals(user).values("id", "name")),
+                    "hospitals": list(get_admin_hospitals(user).values("id", "name", "timezone")),
                 }
             )
 
@@ -310,7 +355,7 @@ class SettingsView(APIView):
                     "first_name": user.first_name,
                     "last_name": user.last_name,
                     "email": user.email,
-                    "hospitals": list(get_admin_hospitals(user).values("id", "name")),
+                    "hospitals": list(get_admin_hospitals(user).values("id", "name", "timezone")),
                 }
             )
 
@@ -467,6 +512,26 @@ class CreateSwapRequestView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        target_employee = target_assignment.employee
+
+        if employee.job != target_employee.job:
+            return Response(
+                {"error": "Shift swaps can only be made between employees with the same job role"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if employee.department.hospital != target_employee.department.hospital:
+            return Response(
+                {"error": "Shift swaps can only be made within the same hospital"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if employee.team != target_employee.team:
+            return Response(
+                {"error": "Shift swaps can only be made within the same team"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         swap = ShiftSwapRequest.objects.create(
             requester=employee,
             requester_assignment=requester_assignment,
@@ -474,6 +539,13 @@ class CreateSwapRequestView(APIView):
             target_assignment=target_assignment,
             reason=reason,
             status="pending",
+        )
+
+        notify(
+            target_assignment.employee.user,
+            "New shift swap request",
+            f"{employee.user.get_full_name()} wants to swap a shift with you.",
+            category="swap",
         )
 
         serializer = ShiftSwapRequestSerializer(swap)
@@ -538,14 +610,22 @@ class AcceptSwapRequestView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if swap.status not in ["pending", "approved"]:
+        if swap.status != "pending":
             return Response(
-                {"error": "This request cannot be accepted in its current state"},
+                {"error": "Only pending requests can be accepted"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         swap.status = "accepted"
         swap.save()
+
+        notify(
+            swap.requester.user,
+            "Swap request accepted",
+            f"{employee.user.get_full_name()} accepted your swap request. "
+            "Awaiting admin approval.",
+            category="swap",
+        )
 
         return Response(
             ShiftSwapRequestSerializer(swap).data, status=status.HTTP_200_OK
@@ -573,6 +653,13 @@ class RejectSwapRequestView(APIView):
 
         swap.status = "rejected"
         swap.save()
+
+        notify(
+            swap.requester.user,
+            "Swap request declined",
+            f"{employee.user.get_full_name()} declined your swap request.",
+            category="swap",
+        )
 
         return Response(
             ShiftSwapRequestSerializer(swap).data, status=status.HTTP_200_OK
@@ -652,6 +739,14 @@ class ApproveTimeOffRequestView(APIView):
         time_off.approval_notes = request.data.get("approval_notes", "")
         time_off.save()
 
+        notify(
+            time_off.employee.user,
+            "Time off approved",
+            f"Your {time_off.get_time_off_type_display()} "
+            f"({time_off.start_date} to {time_off.end_date}) was approved.",
+            category="time_off",
+        )
+
         serializer = TimeOffRequestSerializer(time_off)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -679,6 +774,14 @@ class RejectTimeOffRequestView(APIView):
         time_off.approval_notes = request.data.get("approval_notes", "")
         time_off.save()
 
+        notify(
+            time_off.employee.user,
+            "Time off declined",
+            f"Your {time_off.get_time_off_type_display()} "
+            f"({time_off.start_date} to {time_off.end_date}) was declined.",
+            category="time_off",
+        )
+
         serializer = TimeOffRequestSerializer(time_off)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -701,14 +804,53 @@ class ApproveSwapRequestView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        requester_assignment = swap.requester_assignment
+        target_assignment = swap.target_assignment
+
+        # Re-validate eligibility at approval time: both shifts must still be
+        # in the future and both assignments still active.
+        now = timezone.now()
+        if requester_assignment.shift.start <= now or target_assignment.shift.start <= now:
+            return Response(
+                {"error": "One of the shifts has already started; swap can no longer be approved."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if requester_assignment.status == "cancelled" or target_assignment.status == "cancelled":
+            return Response(
+                {"error": "One of the shift assignments is no longer active."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        requester_employee = requester_assignment.employee
+        target_employee = target_assignment.employee
+
+        if requester_employee.job != target_employee.job:
+            return Response(
+                {"error": "Employees no longer share the same job role; swap cannot be approved"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if requester_employee.department.hospital != target_employee.department.hospital:
+            return Response(
+                {"error": "Employees are no longer in the same hospital; swap cannot be approved"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if requester_employee.team != target_employee.team:
+            return Response(
+                {"error": "Employees are no longer in the same team; swap cannot be approved"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # After the swap each employee takes the other's shift; make sure that
+        # does not double-book them or clash with approved leave.
+        conflict = assignment_conflict(
+            target_employee, requester_assignment.shift, requester_assignment.id
+        ) or assignment_conflict(
+            requester_employee, target_assignment.shift, target_assignment.id
+        )
+        if conflict:
+            return Response({"error": conflict}, status=status.HTTP_400_BAD_REQUEST)
+
         with transaction.atomic():
-            # Swap the assignments
-            requester_assignment = swap.requester_assignment
-            target_assignment = swap.target_assignment
-
-            requester_employee = requester_assignment.employee
-            target_employee = target_assignment.employee
-
             requester_assignment.employee = target_employee
             target_assignment.employee = requester_employee
 
@@ -718,6 +860,14 @@ class ApproveSwapRequestView(APIView):
             swap.status = "approved"
             swap.approved_by = request.user
             swap.save()
+
+        for employee in (requester_employee, target_employee):
+            notify(
+                employee.user,
+                "Shift swap approved",
+                "Your shift swap was approved by an admin. Check your schedule.",
+                category="swap",
+            )
 
         serializer = ShiftSwapRequestSerializer(swap)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -742,8 +892,533 @@ class RejectSwapApprovalView(APIView):
             )
 
         swap.status = "rejected"
-        swap.approved_by = request.user
         swap.save()
+
+        for employee in (swap.requester, swap.target_employee):
+            notify(
+                employee.user,
+                "Shift swap rejected",
+                "An admin rejected the shift swap. Your schedule is unchanged.",
+                category="swap",
+            )
 
         serializer = ShiftSwapRequestSerializer(swap)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+def _assignment_payload(assignment):
+    """Shared serialization for an employee's own assignment."""
+    shift = assignment.shift
+    return {
+        "id": assignment.id,
+        "status": assignment.status,
+        "shift": {
+            "id": shift.id,
+            "shift_type": shift.get_shift_type_display(),
+            "start": shift.start.isoformat(),
+            "end": shift.end.isoformat(),
+            "department": shift.department.name,
+        },
+    }
+
+
+class MyShiftsView(APIView):
+    """The signed-in employee's upcoming (or date-ranged) assignments.
+
+    Backs the mobile Management screen and the full-schedule view. Supports
+    optional ?start=YYYY-MM-DD&end=YYYY-MM-DD; defaults to all upcoming.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            employee = request.user.employee
+        except Employee.DoesNotExist:
+            return Response([])
+
+        assignments = (
+            ShiftAssignment.objects.filter(employee=employee)
+            .exclude(status="cancelled")
+            .select_related("shift", "shift__department")
+            .order_by("shift__start")
+        )
+
+        start = request.query_params.get("start")
+        end = request.query_params.get("end")
+        if start and parse_date(start):
+            assignments = assignments.filter(shift__start__date__gte=parse_date(start))
+        if end and parse_date(end):
+            assignments = assignments.filter(shift__start__date__lte=parse_date(end))
+        if not start and not end:
+            assignments = assignments.filter(shift__start__gte=timezone.now())
+
+        return Response([_assignment_payload(a) for a in assignments])
+
+
+class ShiftDetailView(APIView):
+    """Detail for a single shift, including co-workers on the same shift."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        shift = get_object_or_404(
+            Shift.objects.select_related("department", "department__hospital", "team", "job"), id=pk
+        )
+        coworkers = [
+            {
+                "employee_id": a.employee.id,
+                "name": a.employee.user.get_full_name(),
+                "role": a.employee.job.name,
+                "status": a.status,
+            }
+            for a in shift.assignments.exclude(status="cancelled").select_related(
+                "employee", "employee__user", "employee__job"
+            )
+        ]
+        return Response(
+            {
+                "id": shift.id,
+                "shift_type": shift.get_shift_type_display(),
+                "start": shift.start.isoformat(),
+                "end": shift.end.isoformat(),
+                "department": shift.department.name,
+                "team": shift.team.name,
+                "job": shift.job.name,
+                "notes": shift.notes,
+                "required": required_count_for_shift(shift),
+                "assigned": len(coworkers),
+                "coworkers": coworkers,
+                "hospital_timezone": shift.department.hospital.timezone,
+            }
+        )
+
+
+class CancelTimeOffRequestView(APIView):
+    """Employee cancels their own pending time-off request."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        try:
+            employee = request.user.employee
+        except Employee.DoesNotExist:
+            return Response(
+                {"error": "No employee record found."}, status=status.HTTP_404_NOT_FOUND
+            )
+
+        time_off = get_object_or_404(TimeOffRequest, id=pk)
+        if time_off.employee != employee:
+            return Response(
+                {"error": "You cannot cancel this request."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if time_off.status != "pending":
+            return Response(
+                {"error": "Only pending requests can be cancelled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        time_off.status = "cancelled"
+        time_off.save()
+        return Response(TimeOffRequestSerializer(time_off).data)
+
+
+# ---------------------------------------------------------------------------
+# Account: change / reset password, push-token registration
+# ---------------------------------------------------------------------------
+
+
+class ChangePasswordView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = ChangePasswordSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        request.user.set_password(serializer.validated_data["new_password"])
+        request.user.save()
+        return Response({"message": "Password updated."})
+
+
+class PasswordResetRequestView(APIView):
+    """Generate a reset token and email it. Always returns 200 so the endpoint
+    does not leak which emails exist. In DEBUG the uid/token are returned to
+    make the flow testable without a real mail server.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        serializer = PasswordResetRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+
+        response = {"message": "If that email exists, a reset link has been sent."}
+        user = User.objects.filter(email__iexact=email).first()
+        if user:
+            uid = urlsafe_base64_encode(force_bytes(user.pk))
+            token = default_token_generator.make_token(user)
+            send_mail(
+                subject="Reset your password",
+                message=(
+                    "Use the following details in the app to reset your password.\n"
+                    f"uid: {uid}\ntoken: {token}"
+                ),
+                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@example.com"),
+                recipient_list=[user.email],
+                fail_silently=True,
+            )
+            if settings.DEBUG:
+                response.update({"uid": uid, "token": token})
+        return Response(response)
+
+
+class PasswordResetConfirmView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            uid = force_str(urlsafe_base64_decode(data["uid"]))
+            user = User.objects.get(pk=uid)
+        except (User.DoesNotExist, ValueError, TypeError, OverflowError):
+            return Response(
+                {"error": "Invalid reset link."}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not default_token_generator.check_token(user, data["token"]):
+            return Response(
+                {"error": "Invalid or expired reset link."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user.set_password(data["new_password"])
+        user.save()
+        return Response({"message": "Password reset successful."})
+
+
+class RegisterPushTokenView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        token = request.data.get("expo_push_token", "")
+        request.user.expo_push_token = token
+        request.user.save(update_fields=["expo_push_token"])
+        return Response({"message": "Push token registered."})
+
+
+# ---------------------------------------------------------------------------
+# Notifications (in-app inbox)
+# ---------------------------------------------------------------------------
+
+
+class NotificationListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        notifications = Notification.objects.filter(recipient=request.user)
+        unread = notifications.filter(is_read=False).count()
+        return Response(
+            {
+                "unread_count": unread,
+                "results": NotificationSerializer(notifications, many=True).data,
+            }
+        )
+
+
+class MarkNotificationReadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        notification = get_object_or_404(
+            Notification, id=pk, recipient=request.user
+        )
+        notification.is_read = True
+        notification.save(update_fields=["is_read"])
+        return Response(NotificationSerializer(notification).data)
+
+
+class MarkAllNotificationsReadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        Notification.objects.filter(recipient=request.user, is_read=False).update(
+            is_read=True
+        )
+        return Response({"message": "All notifications marked read."})
+
+
+# ---------------------------------------------------------------------------
+# Admin / manager shift management
+# ---------------------------------------------------------------------------
+
+
+class AdminShiftListCreateView(APIView):
+    """List shifts (optionally by date range) and create new shifts."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        hospitals = get_admin_hospitals(request.user)
+        shifts = (
+            Shift.objects.filter(department__hospital__in=hospitals)
+            .select_related("department", "team", "job")
+            .prefetch_related("assignments__employee__user")
+            .order_by("start")
+        )
+
+        start = request.query_params.get("start")
+        end = request.query_params.get("end")
+        if start and parse_date(start):
+            shifts = shifts.filter(start__date__gte=parse_date(start))
+        if end and parse_date(end):
+            shifts = shifts.filter(start__date__lte=parse_date(end))
+        if not start and not end:
+            shifts = shifts.filter(start__date=timezone.now().date())
+
+        department = request.query_params.get("department")
+        if department:
+            shifts = shifts.filter(department_id=department)
+
+        return Response(AdminShiftSerializer(shifts, many=True).data)
+
+    def post(self, request):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        serializer = AdminShiftSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        shift = serializer.save(created_by=request.user)
+        req = lookup_staffing_requirement(shift)
+        if req:
+            shift.staffing_requirement = req
+            shift.required_count = req.required_count
+            shift.save(update_fields=["staffing_requirement", "required_count"])
+        return Response(
+            AdminShiftSerializer(shift).data, status=status.HTTP_201_CREATED
+        )
+
+
+class AdminShiftDetailView(APIView):
+    """Edit or cancel (delete) a single shift."""
+
+    permission_classes = [IsAuthenticated]
+
+    def _get_shift(self, request, pk):
+        hospitals = get_admin_hospitals(request.user)
+        return get_object_or_404(
+            Shift, id=pk, department__hospital__in=hospitals
+        )
+
+    def patch(self, request, pk):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+        shift = self._get_shift(request, pk)
+        serializer = AdminShiftSerializer(shift, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+    def delete(self, request, pk):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+        shift = self._get_shift(request, pk)
+        # Notify everyone currently assigned that the shift is being cancelled.
+        for assignment in shift.assignments.exclude(status="cancelled").select_related(
+            "employee__user"
+        ):
+            notify(
+                assignment.employee.user,
+                "Shift cancelled",
+                f"Your {shift.get_shift_type_display()} on "
+                f"{shift.start:%Y-%m-%d %H:%M} was cancelled.",
+                category="shift",
+            )
+        shift.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AssignEmployeeView(APIView):
+    """Assign an employee to a shift, enforcing overlap/leave integrity."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        hospitals = get_admin_hospitals(request.user)
+        shift = get_object_or_404(
+            Shift, id=pk, department__hospital__in=hospitals
+        )
+        employee = get_object_or_404(
+            Employee, id=request.data.get("employee_id")
+        )
+
+        if employee.job_id != shift.job_id:
+            return Response(
+                {"error": f"Employee's job ({employee.job}) does not match shift job ({shift.job})."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if shift.assignments.filter(employee=employee).exclude(
+            status="cancelled"
+        ).exists():
+            return Response(
+                {"error": "Employee is already assigned to this shift."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        conflict = assignment_conflict(employee, shift)
+        if conflict:
+            return Response({"error": conflict}, status=status.HTTP_400_BAD_REQUEST)
+
+        ShiftAssignment.objects.create(
+            shift=shift, employee=employee, assigned_by=request.user
+        )
+        notify(
+            employee.user,
+            "New shift assigned",
+            f"You have been assigned a {shift.get_shift_type_display()} on "
+            f"{shift.start:%Y-%m-%d %H:%M}.",
+            category="shift",
+        )
+        return Response(AdminShiftSerializer(shift).data, status=status.HTTP_201_CREATED)
+
+
+class UnassignEmployeeView(APIView):
+    """Remove an assignment from a shift."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        hospitals = get_admin_hospitals(request.user)
+        assignment = get_object_or_404(
+            ShiftAssignment,
+            id=pk,
+            shift__department__hospital__in=hospitals,
+        )
+        shift = assignment.shift
+        employee = assignment.employee
+        assignment.delete()
+        notify(
+            employee.user,
+            "Removed from shift",
+            f"You were removed from the {shift.get_shift_type_display()} on "
+            f"{shift.start:%Y-%m-%d %H:%M}.",
+            category="shift",
+        )
+        return Response(AdminShiftSerializer(shift).data)
+
+
+class ManageOptionsView(APIView):
+    """Form options for the manager scheduling screen: departments (with their
+    teams), jobs, and shift-type choices — scoped to the admin's hospital(s).
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        hospitals = get_admin_hospitals(request.user)
+        departments = (
+            Department.objects.filter(hospital__in=hospitals)
+            .prefetch_related("teams")
+            .order_by("name")
+        )
+        from core.models import Job, ShiftType
+
+        return Response(
+            {
+                "departments": [
+                    {
+                        "id": d.id,
+                        "name": d.name,
+                        "teams": [
+                            {"id": t.id, "name": t.name} for t in d.teams.all()
+                        ],
+                    }
+                    for d in departments
+                ],
+                "jobs": [
+                    {"id": j.id, "name": j.name} for j in Job.objects.order_by("name")
+                ],
+                "shift_types": [
+                    {"value": value, "label": label} for value, label in ShiftType.choices
+                ],
+            }
+        )
+
+
+class AssignableEmployeesView(APIView):
+    """Employees an admin can assign, scoped to their hospital(s)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not is_admin(request.user):
+            return Response(
+                {"error": "Admin access required"}, status=status.HTTP_403_FORBIDDEN
+            )
+
+        hospitals = get_admin_hospitals(request.user)
+        employees = (
+            Employee.objects.filter(
+                is_active=True, department__hospital__in=hospitals
+            )
+            .select_related("user", "job", "department", "team")
+            .order_by("user__first_name")
+        )
+        department = request.query_params.get("department")
+        if department:
+            employees = employees.filter(department_id=department)
+
+        shift_id = request.query_params.get("shift_id")
+        if shift_id:
+            try:
+                target_shift = Shift.objects.get(id=shift_id, department__hospital__in=hospitals)
+                employees = employees.filter(job=target_shift.job)
+            except Shift.DoesNotExist:
+                pass
+
+        return Response(
+            [
+                {
+                    "id": e.id,
+                    "name": e.user.get_full_name(),
+                    "job": e.job.name,
+                    "department": e.department.name,
+                    "team": e.team.name,
+                }
+                for e in employees
+            ]
+        )

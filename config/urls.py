@@ -37,6 +37,22 @@ from core.views import (
     ApproveTimeOffRequestView,
     RejectTimeOffRequestView,
     GetPersonalInfo,
+    MyShiftsView,
+    ShiftDetailView,
+    CancelTimeOffRequestView,
+    ChangePasswordView,
+    PasswordResetRequestView,
+    PasswordResetConfirmView,
+    RegisterPushTokenView,
+    NotificationListView,
+    MarkNotificationReadView,
+    MarkAllNotificationsReadView,
+    AdminShiftListCreateView,
+    AdminShiftDetailView,
+    AssignEmployeeView,
+    UnassignEmployeeView,
+    AssignableEmployeesView,
+    ManageOptionsView,
 )
 
 
@@ -47,8 +63,10 @@ from rest_framework_simplejwt.views import (
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("shifts/", MyShiftsView.as_view()),
     path("shifts/current/", ShiftListCreateView.as_view()),
     path("shifts/available/", AvailableShiftAssignmentsView.as_view()),
+    path("shifts/<int:pk>/detail/", ShiftDetailView.as_view()),
     path("departments/", DepartmentListCreateView.as_view()),
     path("full_record/", GetFullRecordView.as_view()),
     path("api/admin/dashboard/", AdminDashboardView.as_view()),
@@ -56,6 +74,21 @@ urlpatterns = [
     path("settings/", SettingsView.as_view()),
     path("auth/login/", LoginView.as_view()),
     path("auth/refresh/", TokenRefreshView.as_view()),
+    path("auth/change-password/", ChangePasswordView.as_view()),
+    path("auth/password-reset/", PasswordResetRequestView.as_view()),
+    path("auth/password-reset/confirm/", PasswordResetConfirmView.as_view()),
+    path("auth/push-token/", RegisterPushTokenView.as_view()),
+    # Notifications
+    path("notifications/", NotificationListView.as_view()),
+    path("notifications/<int:pk>/read/", MarkNotificationReadView.as_view()),
+    path("notifications/read-all/", MarkAllNotificationsReadView.as_view()),
+    # Admin / manager shift management (prefix avoids the Django admin include)
+    path("manage/shifts/", AdminShiftListCreateView.as_view()),
+    path("manage/shifts/<int:pk>/", AdminShiftDetailView.as_view()),
+    path("manage/shifts/<int:pk>/assign/", AssignEmployeeView.as_view()),
+    path("manage/assignments/<int:pk>/unassign/", UnassignEmployeeView.as_view()),
+    path("manage/assignable-employees/", AssignableEmployeesView.as_view()),
+    path("manage/options/", ManageOptionsView.as_view()),
     # Shift Swap Request Endpoints
     path(
         "shifts/swap-request/",
@@ -106,5 +139,10 @@ urlpatterns = [
         "time-off-requests/<int:pk>/reject/",
         RejectTimeOffRequestView.as_view(),
         name="reject_time_off_request",
+    ),
+    path(
+        "time-off-requests/<int:pk>/cancel/",
+        CancelTimeOffRequestView.as_view(),
+        name="cancel_time_off_request",
     ),
 ]
